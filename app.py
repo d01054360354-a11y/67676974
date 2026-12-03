@@ -5,6 +5,8 @@ import random
 import re
 import os
 import threading
+import sys
+from urllib.parse import urlencode
 
 app = Flask(__name__)
 
@@ -31,19 +33,20 @@ body{font-family:monospace;color:#f5e6ea;background:#050203;padding:6px;min-heig
 .brand span{font-size:10.5px;color:#a86b78}
 .pill{display:flex;align-items:center;gap:6px;padding:5px 11px;border-radius:999px;background:#160a0e;border:1px solid #3d0f1a;font-size:10.5px;color:#a86b78}
 .dot{width:6px;height:6px;border-radius:50%;background:#6b3540}
-.dot.live{background:#ff1f3d;box-shadow:0 0 10px #ff1f3d}
+.dot.live{background:#ff1f3d;box-shadow:0 0 10px #ff1f3d;animation:pulse 1.3s infinite}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.5}}
 .tabs{display:flex;background:#160a0e;border-bottom:1px solid #2a0a12}
-.tab{flex:1;text-align:center;padding:12px;cursor:pointer;font-size:12px;font-weight:700;color:#6b3540}
+.tab{flex:1;text-align:center;padding:12px;cursor:pointer;font-size:12px;font-weight:700;color:#6b3540;transition:.2s}
 .tab.active{color:#ff1f3d;border-bottom:2px solid #ff1f3d}
-.main{display:grid;grid-template-columns:1fr;padding:14px;gap:13px}
+.main{display:grid;grid-template-columns:1fr;padding:14px;gap:13px;overflow:hidden}
 @media(min-width:700px){.main{grid-template-columns:330px 1fr}}
 .sidebar{display:flex;flex-direction:column;gap:13px}
 .section-title{font-size:10px;font-weight:700;color:#ff1f3d;margin-bottom:7px;text-transform:uppercase}
 label.field{display:block;margin-bottom:9px}
 label.field>span{display:block;font-size:10px;color:#a86b78;margin-bottom:5px}
 input,textarea{width:100%;background:#160a0e;border:1px solid #2a0a12;color:#f5e6ea;padding:8px 11px;border-radius:6px;font-size:13px;font-family:monospace;outline:none}
-input:focus,textarea:focus{border-color:#e11d48}
-textarea{height:95px;resize:vertical}
+input:focus,textarea:focus{border-color:#e11d48;box-shadow:0 0 0 3px rgba(225,29,72,.15)}
+textarea{height:95px;resize:vertical;font-size:11px;line-height:1.5}
 .grid-2{display:grid;grid-template-columns:1fr 1fr;gap:9px}
 .stats{display:grid;grid-template-columns:1fr 1fr 1fr;gap:7px}
 .stat{background:#160a0e;border:1px solid #2a0a12;border-radius:8px;padding:9px;text-align:center}
@@ -51,17 +54,21 @@ textarea{height:95px;resize:vertical}
 .stat .lbl{font-size:9px;color:#6b3540;text-transform:uppercase}
 .stat.ok{color:#22c55e}.stat.err{color:#ff1f3d}.stat.tot{color:#fb7185}
 .btns{display:grid;grid-template-columns:1fr 1fr;gap:7px}
-button{border:none;border-radius:7px;padding:11px;font-size:13px;font-weight:700;font-family:monospace;cursor:pointer}
+button{border:none;border-radius:7px;padding:11px;font-size:13px;font-weight:700;font-family:monospace;cursor:pointer;transition:.15s}
+button:active{transform:scale(.97)}
 button:disabled{opacity:.35;cursor:not-allowed}
 .btn-start{background:linear-gradient(135deg,#b91c1c,#ff1f3d);color:#fff}
+.btn-start:hover:not(:disabled){box-shadow:0 4px 20px rgba(255,31,61,.6)}
 .btn-stop{background:#160a0e;color:#f5e6ea;border:1px solid #3d0f1a}
+.btn-stop:hover:not(:disabled){background:#1c070b;border-color:#ff1f3d;color:#ff1f3d}
 .content{display:flex;flex-direction:column;overflow:hidden;min-height:300px}
-.log-bar{padding:8px 16px;border-bottom:1px solid #2a0a12;display:flex;justify-content:space-between;align-items:center}
+.log-bar{padding:8px 16px;border-bottom:1px solid #2a0a12;display:flex;justify-content:space-between;align-items:center;background:#0a0406}
 .log-bar span{font-size:10px;font-weight:700;color:#ff1f3d;text-transform:uppercase}
 .log-bar button{background:none;border:none;color:#6b3540;font-size:11px;padding:4px 8px;cursor:pointer}
+.log-bar button:hover{color:#a86b78}
 .log{flex:1;overflow-y:auto;padding:12px 16px;font-size:11.5px;line-height:1.7;color:#a86b78;background:#050203;max-height:500px}
-.log .ok{color:#22c55e}
-.log .err{color:#ff1f3d}
+.log .ok{color:#22c55e;text-shadow:0 0 8px rgba(34,197,94,.4)}
+.log .err{color:#ff1f3d;text-shadow:0 0 8px rgba(255,31,61,.5)}
 .log .info{color:#94a3b8}
 .hidden{display:none!important}
 </style>
