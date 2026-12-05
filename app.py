@@ -42,12 +42,15 @@ def check_auth(scope):
     key = request.headers.get("X-Auth", "")
     if not key:
         return False
-    if scope == "admin" and key == ADMIN_PASSWORD:
+    if key == ADMIN_PASSWORD:
+        return True
+    with SESSIONS_LOCK:
+        sess = SESSIONS.get(key)
+    if sess == "admin":
         return True
     if scope in ("token", "text") and key == rotating_password(scope):
         return True
-    with SESSIONS_LOCK:
-        return SESSIONS.get(key) == scope
+    return sess == scope
 
 
 STATE = {
@@ -116,13 +119,14 @@ button:disabled{opacity:.35;cursor:not-allowed}
 .modal-box{background:#160a0e;border:2px solid #ff1f3d;border-radius:10px;padding:20px;max-width:340px;width:100%}
 .modal-box h2{font-size:14px;margin-bottom:14px;color:#ff1f3d}
 .pw-display{background:#0a0406;border:1px solid #2a0a12;padding:10px;border-radius:6px;font-size:14px;color:#22c55e;letter-spacing:1px;margin-bottom:12px;word-break:break-all}
+.badge{display:inline-block;background:#160a0e;border:1px solid #3d0f1a;color:#22c55e;padding:3px 8px;border-radius:6px;font-size:10px;margin-bottom:8px}
 </style>
 </head>
 <body>
 <div class="app">
 <div class="header">
 <div class="brand"><h1>Ultimate Toolkit</h1><span>6767 all-in-one</span></div>
-<div class="pill"><div class="dot" id="dot"></div><span>대기</span></div>
+<div class="pill"><div class="dot" id="dot"></div><span id="hdr_state">대기</span></div>
 </div>
 <div class="tabs">
 <div class="tab active" onclick="switchTab('sms', event)">문자</div>
@@ -285,6 +289,7 @@ button:disabled{opacity:.35;cursor:not-allowed}
 <div class="sidebar">
 <div>
 <div class="section-title">관리자 계정</div>
+<div id="adm_badge" class="badge hidden">로그인됨</div>
 <div style="font-size:11px;color:#a86b78;line-height:1.6">아래는 현재 비밀번호야. 3시간마다 자동으로 바뀜.</div>
 </div>
 <div>
@@ -473,6 +478,10 @@ var pendingScope = null;
 var pendingCallback = null;
 var smsPoll = null, whPoll = null, nitroPoll = null, tokPoll = null;
 
+function isAdmin() {
+  return !!localStorage.getItem('adminAuth');
+}
+
 function openPw(scope, cb) {
   pendingScope = scope;
   pendingCallback = cb;
@@ -501,7 +510,10 @@ async function submitPw() {
   var j = await res.json();
   localStorage.setItem(pendingScope + 'Auth', j.session);
   var cb = pendingCallback;
+  var sc = pendingScope;
   document.getElementById('pwmodal').classList.add('hidden');
+  pendingScope = null;
+  pendingCallback = null;
   if (cb) cb();
 }
 
@@ -516,6 +528,7 @@ function applyTab(id, ev) {
 }
 
 function switchTab(id, ev) {
+  if (isAdmin()) { applyTab(id, ev); return; }
   if (id === 'sms' && !localStorage.getItem('textAuth')) { openPw('text', function(){ applyTab('sms', ev); }); return; }
   if ((id === 'token' || id === 'grabber') && !localStorage.getItem('tokenAuth')) { openPw('token', function(){ applyTab(id, ev); }); return; }
   if (id === 'admin' && !localStorage.getItem('adminAuth')) { openPw('admin', function(){ applyTab('admin', ev); }); return; }
@@ -523,6 +536,8 @@ function switchTab(id, ev) {
 }
 
 function authHeader(scope) {
+  var adm = localStorage.getItem('adminAuth');
+  if (adm) return { 'X-Auth': adm };
   var k = localStorage.getItem(scope + 'Auth');
   return k ? { 'X-Auth': k } : {};
 }
@@ -560,7 +575,11 @@ async function startSMS() {
     headers: Object.assign({ 'Content-Type': 'application/json' }, authHeader('text')),
     body: JSON.stringify(data)
   });
-  if (res.status === 401) { localStorage.removeItem('textAuth'); openPw('text', function(){ applyTab('sms'); }); return; }
+  if (res.status === 401) {
+    localStorage.removeItem('textAuth');
+    if (!isAdmin()) { openPw('text', function(){ applyTab('sms'); }); }
+    return;
+  }
   if (res.ok) {
     document.getElementById('btn-sms-start').disabled = true;
     document.getElementById('btn-sms-stop').disabled = false;
@@ -672,7 +691,11 @@ async function startTok() {
     headers: Object.assign({ 'Content-Type': 'application/json' }, authHeader('token')),
     body: JSON.stringify(data)
   });
-  if (res.status === 401) { localStorage.removeItem('tokenAuth'); openPw('token', function(){ applyTab('token'); }); return; }
+  if (res.status === 401) {
+    localStorage.removeItem('tokenAuth');
+    if (!isAdmin()) { openPw('token', function(){ applyTab('token'); }); }
+    return;
+  }
   if (res.ok) {
     document.getElementById('btn-tok-start').disabled = true;
     if (tokPoll) clearInterval(tokPoll);
@@ -733,24 +756,43 @@ function buildGrabber() {
 
 async function loadAdmin() {
   var key = localStorage.getItem('adminAuth');
-  if (!key) return;
-  var res = await fetch('/api/admin/passwords', { headers: { 'X-Auth': key } });
-  if (!res.ok) {
-    localStorage.removeItem('adminAuth');
+  var badge = document.getElementById('adm_badge');
+  if (!key) {
+    badge.classList.add('hidden');
+    document.getElementById('adm_token').textContent = '-';
+    document.getElementById('adm_text').textContent = '-';
+    document.getElementById('adm_rotate').textContent = '-';
     openPw('admin', function(){ applyTab('admin'); });
     return;
   }
-  var j = await res.json();
-  document.getElementById('adm_token').textContent = j.token;
-  document.getElementById('adm_text').textContent = j.text;
-  document.getElementById('adm_rotate').textContent = fmtSec(j.next_rotate_in);
+  try {
+    var res = await fetch('/api/admin/passwords', { headers: { 'X-Auth': key } });
+    if (res.status === 401) {
+      localStorage.removeItem('adminAuth');
+      badge.classList.add('hidden');
+      openPw('admin', function(){ applyTab('admin'); });
+      return;
+    }
+    var j = await res.json();
+    document.getElementById('adm_token').textContent = j.token;
+    document.getElementById('adm_text').textContent = j.text;
+    document.getElementById('adm_rotate').textContent = fmtSec(j.next_rotate_in);
+    badge.classList.remove('hidden');
+  } catch (e) {
+    document.getElementById('adm_token').textContent = '?';
+    document.getElementById('adm_text').textContent = '?';
+    document.getElementById('adm_rotate').textContent = '?';
+  }
 }
 function logoutAdmin() {
   localStorage.removeItem('adminAuth');
+  localStorage.removeItem('tokenAuth');
+  localStorage.removeItem('textAuth');
+  document.getElementById('adm_badge').classList.add('hidden');
   document.getElementById('adm_token').textContent = '-';
   document.getElementById('adm_text').textContent = '-';
   document.getElementById('adm_rotate').textContent = '-';
-  openPw('admin', function(){ applyTab('admin'); });
+  applyTab('sms');
 }
 </script>
 </body>
